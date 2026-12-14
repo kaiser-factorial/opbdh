@@ -23,6 +23,9 @@ from .config import (
 
 USER_AGENT = "opbdh (+https://github.com/lumpenspace/opbdh)"
 
+# RunPod retired REST v1 (rest.runpod.io/v1) in late 2026; v2 lives on api.runpod.io.
+RUNPOD_REST_BASE = "https://api.runpod.io/v2"
+
 
 DEFAULT_RUNPOD_GPU_TYPES = (
     "NVIDIA A100-SXM4-80GB",
@@ -114,12 +117,12 @@ def _runpod_rest(
 ) -> dict[str, Any] | list[Any] | None:
     del search_from
     request = urllib.request.Request(
-        f"https://rest.runpod.io/v1{path}",
+        f"{RUNPOD_REST_BASE}{path}",
         data=(json.dumps(body).encode("utf-8") if body is not None else None),
         headers={
             "Content-Type": "application/json",
             "Authorization": f"Bearer {runpod_api_token(api_token)}",
-            # Cloudflare in front of rest.runpod.io rejects Python's default
+            # Cloudflare in front of the RunPod API rejects Python's default
             # User-Agent outright (HTTP 403, error code 1010).
             "User-Agent": USER_AGENT,
         },
@@ -174,25 +177,28 @@ def create_runpod_pod(
     for gpu_type in gpu_types or runpod_gpu_types():
         for effective_cloud in cloud_options:
             body: dict[str, Any] = {
-                "cloudType": effective_cloud,
-                "computeType": "GPU",
-                "gpuCount": max(1, int(gpu_count)) if gpu_count is not None else 1,
-                "gpuTypeIds": [gpu_type],
-                "gpuTypePriority": "availability",
-                "containerDiskInGb": int(container_disk_gb) if container_disk_gb is not None else DEFAULT_RUNPOD_CONTAINER_DISK_GB,
-                "minVCPUPerGPU": int(min_vcpu_per_gpu) if min_vcpu_per_gpu is not None else DEFAULT_RUNPOD_MIN_VCPU_PER_GPU,
-                "minRAMPerGPU": int(min_ram_per_gpu_gb) if min_ram_per_gpu_gb is not None else DEFAULT_RUNPOD_MIN_RAM_PER_GPU_GB,
                 "name": name[:190],
-                "imageName": (image or "").strip() or DEFAULT_RUNPOD_IMAGE,
+                "cloud": effective_cloud,
+                "image": (image or "").strip() or DEFAULT_RUNPOD_IMAGE,
+                "gpu": {
+                    "id": gpu_type,
+                    "count": max(1, int(gpu_count)) if gpu_count is not None else 1,
+                    "minVcpuCountPerGpu": int(min_vcpu_per_gpu) if min_vcpu_per_gpu is not None else DEFAULT_RUNPOD_MIN_VCPU_PER_GPU,
+                    "minRamPerGpu": int(min_ram_per_gpu_gb) if min_ram_per_gpu_gb is not None else DEFAULT_RUNPOD_MIN_RAM_PER_GPU_GB,
+                },
+                "disk": int(container_disk_gb) if container_disk_gb is not None else DEFAULT_RUNPOD_CONTAINER_DISK_GB,
                 "ports": ["22/tcp"],
-                "supportPublicIp": True,
-                "volumeMountPath": "/workspace",
                 "env": {"SSH_PUBLIC_KEY": public_key, "PUBLIC_KEY": public_key},
             }
             if (network_volume_id or "").strip():
-                body["networkVolumeId"] = str(network_volume_id).strip()
+                body["mounts"] = {"network": [{"volumeId": str(network_volume_id).strip(), "path": "/workspace"}]}
             else:
-                body["volumeInGb"] = int(volume_gb) if volume_gb is not None else DEFAULT_RUNPOD_VOLUME_GB
+                body["mounts"] = {
+                    "persistent": {
+                        "size": max(10, int(volume_gb) if volume_gb is not None else DEFAULT_RUNPOD_VOLUME_GB),
+                        "path": "/workspace",
+                    }
+                }
             try:
                 data = _runpod_rest("POST", "/pods", body=body)
                 if not isinstance(data, dict):
@@ -207,14 +213,18 @@ def create_runpod_pod(
 
 
 def extract_runpod_ssh_target(pod: dict[str, Any]) -> RunpodSshTarget | None:
-    public_ip = str(pod.get("publicIp") or "").strip()
-    port_mappings = pod.get("portMappings")
-    mapped_port: Any = None
-    if isinstance(port_mappings, dict):
-        mapped_port = port_mappings.get("22") or port_mappings.get(22)
-    if not public_ip or mapped_port in {None, ""}:
-        return None
-    return RunpodSshTarget(host=public_ip, port=int(mapped_port))
+    # v2: ssh.direct = {host, port, username, command}; null until 22/tcp is mapped.
+    ssh = pod.get("ssh")
+    direct = ssh.get("direct") if isinstance(ssh, dict) else None
+    if isinstance(direct, dict) and direct.get("host") and direct.get("port"):
+        return RunpodSshTarget(host=str(direct["host"]).strip(), port=int(direct["port"]))
+    runtime = pod.get("runtime")
+    ports = runtime.get("ports") if isinstance(runtime, dict) else None
+    if isinstance(ports, list):
+        for entry in ports:
+            if isinstance(entry, dict) and entry.get("private") == 22 and entry.get("ip") and entry.get("public"):
+                return RunpodSshTarget(host=str(entry["ip"]).strip(), port=int(entry["public"]))
+    return None
 
 
 def wait_for_runpod_pod(pod_id: str, *, search_from: Path | None = None, timeout_seconds: int = 1200) -> dict[str, Any]:
@@ -222,16 +232,16 @@ def wait_for_runpod_pod(pod_id: str, *, search_from: Path | None = None, timeout
     deadline = time.time() + timeout_seconds
     last: dict[str, Any] | None = None
     while time.time() < deadline:
-        pod = _runpod_rest("GET", f"/pods/{pod_id}?includeMachine=true")
+        pod = _runpod_rest("GET", f"/pods/{pod_id}")
         if isinstance(pod, dict):
             last = pod
-            desired_status = str(pod.get("desiredStatus") or "").strip().upper()
-            if desired_status == "RUNNING" and extract_runpod_ssh_target(pod):
+            status = str(pod.get("status") or "").strip().upper()
+            if status == "RUNNING" and extract_runpod_ssh_target(pod):
                 return pod
-            if desired_status in {"EXITED", "TERMINATED"}:
+            if status in {"EXITED", "ERROR", "TERMINATED"}:
                 raise RuntimeError(f"RunPod pod {pod_id} stopped before SSH became available: {pod}")
         time.sleep(10)
-    raise TimeoutError(f"RunPod pod {pod_id} did not expose publicIp and portMappings[22] before timeout: {last}")
+    raise TimeoutError(f"RunPod pod {pod_id} did not expose ssh.direct before timeout: {last}")
 
 
 def delete_runpod_pod(pod_id: str, *, search_from: Path | None = None) -> None:
