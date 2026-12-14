@@ -188,6 +188,7 @@ def create_runpod_pod(
                 },
                 "disk": int(container_disk_gb) if container_disk_gb is not None else DEFAULT_RUNPOD_CONTAINER_DISK_GB,
                 "ports": ["22/tcp"],
+                "startSsh": True,
                 "env": {"SSH_PUBLIC_KEY": public_key, "PUBLIC_KEY": public_key},
             }
             if (network_volume_id or "").strip():
