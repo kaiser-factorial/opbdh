@@ -275,6 +275,9 @@ on_exit() {{
 }}
 trap on_exit EXIT
 date -Is > logs/started_at
+# Ubuntu 24.04 images (e.g. runpod/pytorch:*-ubuntu2404) mark system Python as
+# externally managed (PEP 668); pods are disposable, so install into it anyway.
+export PIP_BREAK_SYSTEM_PACKAGES=1
 python3 -m pip install --upgrade pip
 python3 -m pip install "huggingface-hub>=1.3,<2" "transformers>=5.2,<5.9"
 if [ -f user/requirements.txt ]; then
