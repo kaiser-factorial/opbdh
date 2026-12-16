@@ -869,9 +869,24 @@ def run_plan(
             remote_pid = _start_remote_job(ssh_target, private_key, env=job_env)
             _append_local_log(local_log, f"Remote PID {remote_pid}.")
             eye.update("running your command")
+            # A laptop losing network (sleep, flight, wifi change) must not count as
+            # a job failure: that path deletes the pod and its results. Retry polls
+            # for a grace period; the spend guard and RunPod stopAt still bound cost.
+            poll_grace = float(os.environ.get("OPBDH_POLL_FAILURE_GRACE_MINUTES", "60")) * 60
+            first_poll_failure: float | None = None
             while True:
-                status, returncode = _remote_status(ssh_target, private_key)
-                sync_results_from_pod(ssh_target, private_key, plan.results_dir)
+                try:
+                    status, returncode = _remote_status(ssh_target, private_key)
+                    sync_results_from_pod(ssh_target, private_key, plan.results_dir)
+                    first_poll_failure = None
+                except Exception as poll_exc:
+                    now = time.time()
+                    first_poll_failure = first_poll_failure or now
+                    if now - first_poll_failure > poll_grace:
+                        raise
+                    _append_local_log(local_log, f"Poll failed, retrying: {poll_exc}")
+                    time.sleep(max(5, int(plan.config.poll_seconds)))
+                    continue
                 if status == "done":
                     final_code = returncode if returncode is not None else 1
                     _append_local_log(local_log, f"Remote job finished with exit code {final_code}.")
