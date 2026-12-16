@@ -191,6 +191,12 @@ def create_runpod_pod(
                 "startSsh": True,
                 "env": {"SSH_PUBLIC_KEY": public_key, "PUBLIC_KEY": public_key},
             }
+            stop_hours = os.environ.get("OPBDH_RUNPOD_STOP_AFTER_HOURS", "").strip()
+            if stop_hours:
+                # Backstop if the local monitor dies (laptop asleep/offline): RunPod
+                # stops the pod itself at this time, ending GPU billing.
+                stop_at = time.time() + float(stop_hours) * 3600
+                body["stopAt"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(stop_at))
             if (network_volume_id or "").strip():
                 body["mounts"] = {"network": [{"volumeId": str(network_volume_id).strip(), "path": "/workspace"}]}
             else:
