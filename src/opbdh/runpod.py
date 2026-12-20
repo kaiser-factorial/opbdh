@@ -275,6 +275,9 @@ on_exit() {{
 }}
 trap on_exit EXIT
 date -Is > logs/started_at
+# Ubuntu 24.04 images (e.g. runpod/pytorch:*-ubuntu2404) mark system Python as
+# externally managed (PEP 668); pods are disposable, so install into it anyway.
+export PIP_BREAK_SYSTEM_PACKAGES=1
 python3 -m pip install --upgrade pip
 python3 -m pip install "huggingface-hub>=1.3,<2" "transformers>=5.2,<5.9"
 if [ -f user/requirements.txt ]; then
@@ -554,11 +557,23 @@ def _extract_tar_archive_safely(archive: tarfile.TarFile, destination: Path) -> 
     archive.extractall(destination)
 
 
+def _sync_exclude_flags() -> str:
+    """OPBDH_SYNC_EXCLUDE: comma-separated globs left on the pod (e.g. "*.pt,*.safetensors").
+
+    Use it when checkpoints are pushed elsewhere (e.g. Hugging Face) and the
+    local machine should only receive logs and small results.
+    """
+    import os as _os
+
+    patterns = [p.strip() for p in _os.environ.get("OPBDH_SYNC_EXCLUDE", "").split(",") if p.strip()]
+    return "".join(f" --exclude={shlex.quote(p)}" for p in patterns)
+
+
 def sync_results_from_pod(ssh_target: RunpodSshTarget, key_path: Path, destination: Path) -> None:
     destination.mkdir(parents=True, exist_ok=True)
     completed = subprocess.run(
         ssh_base(ssh_target, key_path)
-        + [remote_bash_command(f"cd {RUN_ROOT} && tar czf - logs results 2>/dev/null || true")],
+        + [remote_bash_command(f"cd {RUN_ROOT} && tar czf -{_sync_exclude_flags()} logs results 2>/dev/null || true")],
         capture_output=True,
     )
     if completed.returncode != 0:
@@ -784,7 +799,8 @@ def run_plan(
                 if _gpu_override:
                     _override_list = [g.strip() for g in _gpu_override.split(",") if g.strip()]
                     _filtered = [g for g in plan.gpu_type_ids if g in _override_list]
-                    _effective_gpu_types = _filtered if _filtered else plan.gpu_type_ids
+                    # An explicit pin wins even if the price/VRAM planner didn't list it.
+                    _effective_gpu_types = _filtered or _override_list
                 else:
                     _effective_gpu_types = plan.gpu_type_ids
                 try:
@@ -866,9 +882,24 @@ def run_plan(
             remote_pid = _start_remote_job(ssh_target, private_key, env=job_env)
             _append_local_log(local_log, f"Remote PID {remote_pid}.")
             eye.update("running your command")
+            # A laptop losing network (sleep, flight, wifi change) must not count as
+            # a job failure: that path deletes the pod and its results. Retry polls
+            # for a grace period; the spend guard and RunPod stopAt still bound cost.
+            poll_grace = float(os.environ.get("OPBDH_POLL_FAILURE_GRACE_MINUTES", "60")) * 60
+            first_poll_failure: float | None = None
             while True:
-                status, returncode = _remote_status(ssh_target, private_key)
-                sync_results_from_pod(ssh_target, private_key, plan.results_dir)
+                try:
+                    status, returncode = _remote_status(ssh_target, private_key)
+                    sync_results_from_pod(ssh_target, private_key, plan.results_dir)
+                    first_poll_failure = None
+                except Exception as poll_exc:
+                    now = time.time()
+                    first_poll_failure = first_poll_failure or now
+                    if now - first_poll_failure > poll_grace:
+                        raise
+                    _append_local_log(local_log, f"Poll failed, retrying: {poll_exc}")
+                    time.sleep(max(5, int(plan.config.poll_seconds)))
+                    continue
                 if status == "done":
                     final_code = returncode if returncode is not None else 1
                     _append_local_log(local_log, f"Remote job finished with exit code {final_code}.")

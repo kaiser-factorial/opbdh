@@ -127,7 +127,7 @@ def test_runpod_balance_fails_soft_without_exposing_the_token(monkeypatch, capsy
 )
 def test_runpod_rest_classifies_pod_credit_failures(monkeypatch, status, detail) -> None:
     error = urllib.error.HTTPError(
-        "https://rest.runpod.io/v1/pods",
+        "https://api.runpod.io/v2/pods",
         status,
         "request failed",
         {},
@@ -141,7 +141,7 @@ def test_runpod_rest_classifies_pod_credit_failures(monkeypatch, status, detail)
 
 def test_runpod_rest_does_not_classify_other_failures_as_credit_errors(monkeypatch) -> None:
     error = urllib.error.HTTPError(
-        "https://rest.runpod.io/v1/networkvolumes",
+        "https://api.runpod.io/v2/networkvolumes",
         402,
         "payment required",
         {},
@@ -156,7 +156,7 @@ def test_runpod_rest_does_not_classify_other_failures_as_credit_errors(monkeypat
 
 def test_runpod_rest_leaves_unrelated_pod_errors_generic(monkeypatch) -> None:
     error = urllib.error.HTTPError(
-        "https://rest.runpod.io/v1/pods",
+        "https://api.runpod.io/v2/pods",
         500,
         "server error",
         {},
@@ -220,3 +220,12 @@ def test_runpod_rest_identifies_itself(monkeypatch) -> None:
     monkeypatch.setattr(remote.urllib.request, "urlopen", urlopen)
     remote._runpod_rest("GET", "/pods", api_token="token")
     assert seen["ua"] == remote.USER_AGENT and seen["ua"].startswith("opbdh")
+
+
+def test_sync_exclude_flags(monkeypatch):
+    from opbdh.runpod import _sync_exclude_flags
+
+    monkeypatch.delenv("OPBDH_SYNC_EXCLUDE", raising=False)
+    assert _sync_exclude_flags() == ""
+    monkeypatch.setenv("OPBDH_SYNC_EXCLUDE", "*.pt, *.safetensors,")
+    assert _sync_exclude_flags() == " --exclude='*.pt' --exclude='*.safetensors'"
