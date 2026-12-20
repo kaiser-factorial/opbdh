@@ -220,3 +220,12 @@ def test_runpod_rest_identifies_itself(monkeypatch) -> None:
     monkeypatch.setattr(remote.urllib.request, "urlopen", urlopen)
     remote._runpod_rest("GET", "/pods", api_token="token")
     assert seen["ua"] == remote.USER_AGENT and seen["ua"].startswith("opbdh")
+
+
+def test_sync_exclude_flags(monkeypatch):
+    from opbdh.runpod import _sync_exclude_flags
+
+    monkeypatch.delenv("OPBDH_SYNC_EXCLUDE", raising=False)
+    assert _sync_exclude_flags() == ""
+    monkeypatch.setenv("OPBDH_SYNC_EXCLUDE", "*.pt, *.safetensors,")
+    assert _sync_exclude_flags() == " --exclude='*.pt' --exclude='*.safetensors'"

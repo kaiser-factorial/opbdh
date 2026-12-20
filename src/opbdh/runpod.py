@@ -557,11 +557,23 @@ def _extract_tar_archive_safely(archive: tarfile.TarFile, destination: Path) -> 
     archive.extractall(destination)
 
 
+def _sync_exclude_flags() -> str:
+    """OPBDH_SYNC_EXCLUDE: comma-separated globs left on the pod (e.g. "*.pt,*.safetensors").
+
+    Use it when checkpoints are pushed elsewhere (e.g. Hugging Face) and the
+    local machine should only receive logs and small results.
+    """
+    import os as _os
+
+    patterns = [p.strip() for p in _os.environ.get("OPBDH_SYNC_EXCLUDE", "").split(",") if p.strip()]
+    return "".join(f" --exclude={shlex.quote(p)}" for p in patterns)
+
+
 def sync_results_from_pod(ssh_target: RunpodSshTarget, key_path: Path, destination: Path) -> None:
     destination.mkdir(parents=True, exist_ok=True)
     completed = subprocess.run(
         ssh_base(ssh_target, key_path)
-        + [remote_bash_command(f"cd {RUN_ROOT} && tar czf - logs results 2>/dev/null || true")],
+        + [remote_bash_command(f"cd {RUN_ROOT} && tar czf -{_sync_exclude_flags()} logs results 2>/dev/null || true")],
         capture_output=True,
     )
     if completed.returncode != 0:
