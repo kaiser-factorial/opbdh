@@ -787,7 +787,8 @@ def run_plan(
                 if _gpu_override:
                     _override_list = [g.strip() for g in _gpu_override.split(",") if g.strip()]
                     _filtered = [g for g in plan.gpu_type_ids if g in _override_list]
-                    _effective_gpu_types = _filtered if _filtered else plan.gpu_type_ids
+                    # An explicit pin wins even if the price/VRAM planner didn't list it.
+                    _effective_gpu_types = _filtered or _override_list
                 else:
                     _effective_gpu_types = plan.gpu_type_ids
                 try:
